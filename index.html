@@ -3188,7 +3188,8 @@ function paymentCashAmount(p){
 // bill 1,000 - discount 100 = Expected 900, Collected 900, Pending 0 — instead
 // of Expected 1,000 / Collected 900 / "Pending 100" for a fully settled user.
 function monthDiscountTotal(mKey){
-  return State.data.recoveryPayments.filter(p=>p.month===mKey).reduce((s,p)=>s+Number(p.discount||0),0);
+  const ids = new Set(State.data.customers.map(c=>c.id));
+  return State.data.recoveryPayments.filter(p=>p.month===mKey && ids.has(p.customerId)).reduce((s,p)=>s+Number(p.discount||0),0);
 }
 function custTotalDiscount(c){
   return State.data.recoveryPayments.filter(p=>p.customerId===c.id).reduce((s,p)=>s+Number(p.discount||0),0);
@@ -3223,8 +3224,9 @@ function recRowDetailHtml(c, month, allMonths, due){
 // within + later is exactly the month's Collected figure.
 function monthCollectedSplit(month, customerId){
   let within = 0, later = 0;
+  const ids = new Set(State.data.customers.map(c=>c.id));
   State.data.recoveryPayments.forEach(p=>{
-    if(p.month!==month || (customerId && p.customerId!==customerId)) return;
+    if(p.month!==month || (customerId && p.customerId!==customerId) || !ids.has(p.customerId)) return;
     const cash = paymentCashAmount(p);
     if(monthKey(p.date) > month) later += cash; else within += cash;
   });
@@ -3250,6 +3252,55 @@ function allMonthsSplitHtml(){
 function collectedSplitHtml(month){
   const sp = monthCollectedSplit(month);
   return `<div class="small-muted" style="font-size:11px;margin-top:2px;line-height:1.5;">Within ${monthLabel(month+'-01').split(' ')[0]}: <b>${fmtMoney(sp.within)}</b><br>Later: <b>${fmtMoney(sp.later)}</b></div>${(function(){ const od = monthOldDuesReceived(month); return od>0.01 ? `<div class="small-muted" style="font-size:11px;margin-top:4px;line-height:1.5;border-top:1px dashed var(--border);padding-top:4px;">Old dues received in ${monthLabel(month+'-01').split(' ')[0]}: <b>${fmtMoney(od)}</b><br>(separate — not part of this month's Expected)</div>` : ''; })()}`;
+}
+// ===== Reporting sync helpers =====
+// One definition of "live" payment (belongs to an existing customer) and of
+// every Recovery total, so Monthly cards, Pending tab and reports can't drift.
+function recCustIdSet(){ return new Set(State.data.customers.map(c=>c.id)); }
+function recPayIsOrphan(p, ids){ return !(ids||recCustIdSet()).has(p.customerId); }
+function recOrphanPayments(){ const ids=recCustIdSet(); return State.data.recoveryPayments.filter(p=>!ids.has(p.customerId)); }
+function recRound2(n){ return Math.round((Number(n)||0)*100)/100; }
+// Sum of what each customer still owes (never negative per customer) — same
+// figure the Pending tab and every row of the list show.
+function recAllPendingSum(){ return recRound2(State.data.customers.reduce((s,c)=>s+custPendingBalance(c),0)); }
+function recMonthPendingSum(month){
+  return recRound2(State.data.customers.reduce((s,c)=>s+Math.max(0, recRound2(custMonthDueAmount(c,month)-custMonthPaidAmount(c,month))),0));
+}
+function recSummary(month){
+  const d = State.data, allMonths = month==='ALL';
+  const ids = recCustIdSet();
+  let expected, collected, pending;
+  if(allMonths){
+    expected = d.customers.reduce((s,c)=>s+custTotalBilled(c)-custTotalDiscount(c),0);
+    collected = d.customers.reduce((s,c)=>s+custTotalCashRecovered(c),0);
+    pending = recAllPendingSum();
+  }else{
+    expected = d.customers.reduce((s,c)=>s+custMonthDueAmount(c,month),0) - monthDiscountTotal(month);
+    collected = d.recoveryPayments.filter(p=>p.month===month && ids.has(p.customerId)).reduce((s,p)=>s+paymentCashAmount(p),0);
+    pending = recMonthPendingSum(month);
+  }
+  expected = recRound2(expected); collected = recRound2(collected);
+  const orph = d.recoveryPayments.filter(p=>!ids.has(p.customerId) && (allMonths || p.month===month));
+  return {allMonths, expected, collected, pending,
+          overpaid: recRound2(pending - (expected - collected)),
+          orphanCash: recRound2(orph.reduce((s,p)=>s+paymentCashAmount(p),0)), orphanCount: orph.length};
+}
+function recStatsFill(month){
+  const r = recSummary(month), allMonths = r.allMonths;
+  const mini = document.getElementById('recMini');
+  const stFilter = State._recoveryStatusFilter||'';
+  if(mini) mini.innerHTML = `${allMonths?'All Months':monthLabel(month+'-01')}${stFilter?' · '+stFilter:''} — Exp <b>${fmtMoney(r.expected)}</b> · Col <b class="g">${fmtMoney(r.collected)}</b> · Pend <b class="r">${fmtMoney(r.pending)}</b>`;
+  const extra = [];
+  if(Math.abs(r.overpaid)>0.01) extra.push(`<div class="small-muted" style="font-size:11px;margin-top:4px;border-top:1px dashed var(--border);padding-top:4px;">Pending counts each user separately. Overpaid/advance of <b>${fmtMoney(r.overpaid)}</b> is not netted against others' dues (Expected − Collected + Overpaid = Pending).</div>`);
+  if(r.orphanCount>0) extra.push(`<div class="small-muted" style="font-size:11px;margin-top:4px;color:var(--red);">⚠ ${r.orphanCount} payment(s), ${fmtMoney(r.orphanCash)} belong to deleted users — not counted above. <a href="javascript:void(0)" onclick="event.stopPropagation();Recovery.openOrphans()">Fix</a></div>`);
+  const el = document.getElementById('recStats'); if(!el) return;
+  el.innerHTML = `
+      <div class="card stat-card"><div class="lbl">${allMonths?'Total Billed — All Time':'Expected'}</div><div class="val">${fmtMoney(r.expected)}</div></div>
+      <div class="card stat-card accent-green tap-more" onclick="this.parentElement.classList.toggle('show-more')"><div class="lbl">${allMonths?'Total Collected — All Time':'Collected'}</div><div class="val">${fmtMoney(r.collected)}</div><div class="tap-hint">tap for details ▾</div><div class="stat-more">${allMonths?allMonthsSplitHtml():collectedSplitHtml(month)}${extra.join('')}</div></div>
+      <div class="card stat-card accent-red"><div class="lbl">${allMonths?'Grand Total Pending — All Months':'Total Pending — '+monthLabel(month+'-01')}</div><div class="val">${fmtMoney(r.pending)}</div></div>`;
+  const ob = document.getElementById('recOrphanBanner');
+  if(ob){ const all = recOrphanPayments(); ob.style.display = all.length?'block':'none';
+    if(all.length) ob.innerHTML = `⚠ ${all.length} payment(s) (${fmtMoney(all.reduce((s,p)=>s+paymentCashAmount(p),0))}) have no user (user was deleted). <a href="javascript:void(0)" onclick="Recovery.openOrphans()">Review &amp; fix</a>`; }
 }
 function custTotalCashRecovered(c){
   return State.data.recoveryPayments.filter(p=>p.customerId===c.id).reduce((s,p)=>s+paymentCashAmount(p),0)
@@ -3661,6 +3712,12 @@ const Customers = {
   // PATCH 1 — Connection Reclaim Logic: don't silently delete allocated
   // hardware. If this customer has any materials on record, ask whether
   // they go back to Active Stock or to Faulty Scrap before removing them.
+  // Keep the customer's name on their payment records after deletion, so
+  // reports show "Name (deleted)" instead of a blank user.
+  _stampDeleted(id){
+    const c = State.data.customers.find(x=>x.id===id); if(!c) return;
+    State.data.recoveryPayments.forEach(p=>{ if(p.customerId===id) p.customerName = c.name; });
+  },
   delete(id){
     const c = State.data.customers.find(x=>x.id===id);
     if(!c) return;
@@ -3669,6 +3726,7 @@ const Customers = {
       return;
     }
     if(!confirm('Are you sure you want to delete this customer?')) return;
+    Customers._stampDeleted(id);
     State.data.customers = State.data.customers.filter(x=>x.id!==id);
     // BUGFIX: was renderPage(), which re-rendered whatever page happened to
     // be active — if the profile was opened from Recovery/Pending, that left
@@ -3702,6 +3760,7 @@ const Customers = {
     if(!c) return;
     if(action==='stock') Inventory.reclaim(c.materialsUsed, 'active');
     else if(action==='scrap') Inventory.reclaim(c.materialsUsed, 'scrap');
+    Customers._stampDeleted(id);
     State.data.customers = State.data.customers.filter(x=>x.id!==id);
     persist(); closeModal();
     toast(action==='stock' ? 'Connection removed — Hardware returned to Active Stock' :
@@ -5306,6 +5365,7 @@ Pages.recovery = function(){
           reportRangeControls('recRangeStart','recRangeEnd', rRepFrom, rRepTo, 'Reports.renderUserRecoveryRange()', 'Recovery Report'),
           ()=>Reports.renderUserRecoveryRange())}
       </div>
+      <div id="recOrphanBanner" style="display:none;font-size:11px;background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;border-radius:6px;padding:4px 8px;margin-bottom:6px;"></div>
       <div class="rec-mini" id="recMini"></div>
       <div class="grid grid-3" id="recStats"></div>
     </div>
@@ -5336,27 +5396,15 @@ Pages.recovery = function(){
     // undercount Expected for exactly the month it matters most. Route
     // through custMonthDueAmount/custTotalBilled everywhere so this stat
     // can never drift from what each customer row actually shows.
-    let expected, collected, dueFn, paidFn;
+    let dueFn, paidFn;
     if(allMonths){
-      expected = d.customers.reduce((s,c)=>s+custTotalBilled(c)-custTotalDiscount(c),0);
-      collected = d.customers.reduce((s,c)=>s+custTotalCashRecovered(c),0);
-      // BUGFIX: rows used to take due = pending balance (already billed - paid)
-      // and then subtract paid AGAIN, so anyone who had paid more than their
-      // remaining balance showed as settled in All Months. Use billed - paid.
       dueFn = c=>custTotalBilled(c);
       paidFn = c=>custTotalPaid(c);
     }else{
-      expected = d.customers.reduce((s,c)=>s+custMonthDueAmount(c, month),0) - monthDiscountTotal(month);
-      collected = d.recoveryPayments.filter(p=>p.month===month).reduce((s,p)=>s+paymentCashAmount(p),0);
       dueFn = c=>custMonthDueAmount(c, month);
       paidFn = c=>custMonthPaidAmount(c, month);
     }
-    $('#recMini').innerHTML = `${allMonths?'All Months':monthLabel(month+'-01')}${stFilter?' · '+(stFilter==='Unpaid'?'Unpaid':stFilter):''} — Exp <b>${fmtMoney(expected)}</b> · Col <b class="g">${fmtMoney(collected)}</b> · Pend <b class="r">${fmtMoney(Math.max(0,expected-collected))}</b>`;
-    $('#recStats').innerHTML = `
-      <div class="card stat-card"><div class="lbl">${allMonths?'Total Billed — All Time':'Expected'}</div><div class="val">${fmtMoney(expected)}</div></div>
-      <div class="card stat-card accent-green tap-more" onclick="this.parentElement.classList.toggle('show-more')"><div class="lbl">${allMonths?'Total Collected — All Time':'Collected'}</div><div class="val">${fmtMoney(collected)}</div><div class="tap-hint">tap for details ▾</div><div class="stat-more">${allMonths?allMonthsSplitHtml():collectedSplitHtml(month)}</div></div>
-      <div class="card stat-card accent-red"><div class="lbl">${allMonths?'Grand Total Pending — All Months':'Total Pending — '+monthLabel(month+'-01')}</div><div class="val">${fmtMoney(Math.max(0,expected-collected))}</div></div>
-    `;
+    recStatsFill(month);
 
     const rows = d.customers.filter(c=>
       (allMonths || !custStartDate(c) || month >= monthKey(custStartDate(c))) &&
@@ -5877,6 +5925,37 @@ const Recovery = {
   // Removes ONE payment whose user no longer exists (shown as "—" in the
   // Recovery report), together with its matching Recovery income line. It
   // refuses to touch a payment that still belongs to an existing user.
+  // Lists every payment whose user no longer exists, with Assign / Delete.
+  openOrphans(){
+    const orph = recOrphanPayments().slice().sort((a,b)=>new Date(a.date)-new Date(b.date));
+    if(!orph.length){ toast('No unassigned payments','ok'); return; }
+    const opts = State.data.customers.slice().sort((a,b)=>(a.name||'').localeCompare(b.name||''))
+      .map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('');
+    openModal(`
+      <div class="modal-header"><h3>⚠ Payments without a user</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+      <div class="small-muted" style="margin-bottom:8px;">These payments belong to users that were deleted. Assign each to the right user, or delete it if it was a mistake.</div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Date / Month</th><th>Cash</th><th>Was</th><th>Action</th></tr></thead>
+        <tbody>${orph.map(p=>`<tr>
+          <td>${fmtDate(p.date)}<div class="small-muted" style="font-size:10px;">${esc(monthOrOpeningLabel(p.month))}</div></td>
+          <td>${fmtMoney(paymentCashAmount(p))}</td>
+          <td>${esc(p.customerName||'(name not saved)')}<div class="small-muted" style="font-size:10px;">${esc(p.collector||'-')}</div></td>
+          <td><select id="orph_${p.id}" style="max-width:130px;font-size:11px;"><option value="">Assign to…</option>${opts}</select>
+            <button class="btn sm green" onclick="Recovery.assignOrphan('${p.id}')">Assign</button>
+            <button class="btn sm red" onclick="Recovery.deleteOrphanPayment('${p.id}');closeModal();">Delete</button></td>
+        </tr>`).join('')}</tbody>
+      </table></div>`);
+  },
+  assignOrphan(paymentId){
+    const pay = State.data.recoveryPayments.find(p=>p.id===paymentId); if(!pay) return;
+    const sel = document.getElementById('orph_'+paymentId); const cid = sel && sel.value;
+    if(!cid){ toast('Choose a user first','err'); return; }
+    const c = State.data.customers.find(x=>x.id===cid); if(!c) return;
+    pay.customerId = cid; delete pay.customerName;
+    persist(); toast('Payment assigned to '+c.name,'ok'); closeModal();
+    renderPage();
+    if(typeof Reports!=='undefined' && Reports.renderUserRecoveryRange) Reports.renderUserRecoveryRange();
+  },
   deleteOrphanPayment(paymentId){
     const pay = State.data.recoveryPayments.find(p=>p.id===paymentId);
     if(!pay){ toast('Payment record not found','err'); return; }
@@ -6074,23 +6153,8 @@ const Recovery = {
     const stFilter = $('#recStatusFilter') ? $('#recStatusFilter').value : (State._recoveryStatusFilter||'');
     const dueLabel = allMonths ? 'Total Due' : 'Due';
 
-    // Stat cards are cheap global sums — safe/correct to just recompute
-    // and redraw them fresh rather than trying to patch a running total.
-    let expected, collected;
-    if(allMonths){
-      expected = d.customers.reduce((s,x)=>s+custTotalBilled(x)-custTotalDiscount(x),0);
-      collected = d.customers.reduce((s,x)=>s+custTotalCashRecovered(x),0);
-    }else{
-      expected = d.customers.reduce((s,x)=>s+custMonthDueAmount(x, month),0) - monthDiscountTotal(month);
-      collected = d.recoveryPayments.filter(p=>p.month===month).reduce((s,p)=>s+paymentCashAmount(p),0);
-    }
-    const recMiniEl = document.getElementById('recMini');
-    if(recMiniEl) recMiniEl.innerHTML = `${allMonths?'All Months':monthLabel(month+'-01')} — Exp <b>${fmtMoney(expected)}</b> · Col <b class="g">${fmtMoney(collected)}</b> · Pend <b class="r">${fmtMoney(Math.max(0,expected-collected))}</b>`;
-    recStats.innerHTML = `
-      <div class="card stat-card"><div class="lbl">${allMonths?'Total Billed — All Time':'Expected'}</div><div class="val">${fmtMoney(expected)}</div></div>
-      <div class="card stat-card accent-green tap-more" onclick="this.parentElement.classList.toggle('show-more')"><div class="lbl">${allMonths?'Total Collected — All Time':'Collected'}</div><div class="val">${fmtMoney(collected)}</div><div class="tap-hint">tap for details ▾</div><div class="stat-more">${allMonths?allMonthsSplitHtml():collectedSplitHtml(month)}</div></div>
-      <div class="card stat-card accent-red"><div class="lbl">${allMonths?'Grand Total Pending — All Months':'Total Pending — '+monthLabel(month+'-01')}</div><div class="val">${fmtMoney(Math.max(0,expected-collected))}</div></div>
-    `;
+    // Stat cards: one shared function so they always match the main render.
+    recStatsFill(month);
 
     const due = allMonths ? custTotalBilled(c) : custMonthDueAmount(c, month);
     const paid = allMonths ? custTotalPaid(c) : custMonthPaidAmount(c, month);
@@ -8031,19 +8095,38 @@ const Reports = {
           <option value="ONTIME" ${mode==='ONTIME'?'selected':''}>On-time recoveries only (same as Cashflow card)</option>
         </select></div>
       <div class="small-muted" style="margin-bottom:8px;">${mode==='ONTIME'?'On-time recoveries only':'All cash received'} &nbsp;|&nbsp; ${fmtDate(from)} – ${fmtDate(to)} &nbsp;|&nbsp; <b>${rows.length}</b> payment(s) &nbsp;|&nbsp; Total Recovered: <b style="color:var(--green);">${fmtMoney(total)}</b>${mode==='ALL' && olderDues>0.01 ? `<br>of which older-month dues &amp; opening balances: <b>${fmtMoney(olderDues)}</b> &nbsp;·&nbsp; on-time: <b>${fmtMoney(total-olderDues)}</b>` : ''}</div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>Date</th><th>User</th><th>Month</th><th>Monthly Bill</th><th>Paid</th><th>Balance</th><th>Collector</th></tr></thead>
-        <tbody>
-          ${rows.map(p=>{
-            const c = State.data.customers.find(x=>x.id===p.customerId);
-            const bill = c ? custMonthDueAmount(c, p.month) : null;
-            const cash = paymentCashAmount(p);
-            const disc = Number(p.discount||0);
-            const balance = bill==null ? null : Math.max(0, Math.round((bill - (settledAfter.get(p)||0))*100)/100);
-            return `<tr><td>${fmtDate(p.date)}</td><td>${esc(c?c.name:'—')}</td><td>${esc(monthOrOpeningLabel(p.month))}</td><td>${bill==null?'—':fmtMoney(bill)}</td><td>${fmtMoney(cash)}${disc>0.01?`<div class="small-muted" style="font-size:10px;">+ discount ${fmtMoney(disc)}</div>`:''}</td><td style="font-weight:700;color:${balance==null||balance<=0.01?'var(--green)':'var(--red)'};">${balance==null?'—':fmtMoney(balance)}</td><td>${esc(p.collector||'-')}${c?'':` <button class="btn sm red" onclick="Recovery.deleteOrphanPayment('${p.id}')">Delete</button>`}</td></tr>`;
-          }).join('') || '<tr><td colspan="7" class="small-muted">No payments in this period</td></tr>'}
-        </tbody>
-      </table></div>
+      ${(function(){
+        // One line per (user, month): bill counted once, cash and discount
+        // summed, balance after the LAST payment — so a bill settled in two
+        // steps (cash + a later discount) never shows twice or double-counts.
+        const ids = recCustIdSet();
+        const groups = new Map();
+        rows.forEach(p=>{
+          const k = p.customerId+'|'+p.month;
+          if(!groups.has(k)) groups.set(k, {p0:p, list:[]});
+          groups.get(k).list.push(p);
+        });
+        const lines = Array.from(groups.values()).map(g=>{
+          const c = State.data.customers.find(x=>x.id===g.p0.customerId);
+          const last = g.list[g.list.length-1];
+          const bill = c ? custMonthDueAmount(c, g.p0.month) : null;
+          const cash = g.list.reduce((t,x)=>t+paymentCashAmount(x),0);
+          const disc = g.list.reduce((t,x)=>t+Number(x.discount||0),0);
+          const balance = bill==null ? null : Math.max(0, Math.round((bill-(settledAfter.get(last)||0))*100)/100);
+          const name = c ? c.name : (g.p0.customerName ? g.p0.customerName+' (deleted)' : '⚠ Unknown user');
+          return {c, g, bill, cash, disc, balance, name, last, collectors:[...new Set(g.list.map(x=>x.collector||'-'))].join(', ')};
+        });
+        const tBill = lines.reduce((t,l)=>t+(l.bill||0),0), tCash = lines.reduce((t,l)=>t+l.cash,0),
+              tDisc = lines.reduce((t,l)=>t+l.disc,0), tBal = lines.reduce((t,l)=>t+(l.balance||0),0);
+        const orphLines = lines.filter(l=>!l.c);
+        return `${orphLines.length?`<div class="small-muted" style="color:var(--red);margin-bottom:6px;">⚠ ${orphLines.length} line(s) belong to deleted/unknown users (${fmtMoney(orphLines.reduce((t,l)=>t+l.cash,0))}). <a href="javascript:void(0)" onclick="Recovery.openOrphans()">Review &amp; fix</a></div>`:''}
+        <div class="small-muted" style="margin-bottom:6px;"><b>${lines.length}</b> user-month line(s) from ${rows.length} payment(s) — a bill paid in several steps is shown once.</div>
+        <div class="table-wrap"><table>
+        <thead><tr><th>#</th><th>Date</th><th>User</th><th>Month</th><th>Monthly Bill</th><th>Paid</th><th>Discount</th><th>Balance</th><th>Collector</th></tr></thead>
+        <tbody>${lines.map((l,i)=>`<tr${l.c?'':' style="background:#fef2f2;"'}><td>${i+1}</td><td>${fmtDate(l.last.date)}${l.g.list.length>1?`<div class="small-muted" style="font-size:10px;">${l.g.list.length} payments</div>`:''}</td><td>${esc(l.name)}</td><td>${esc(monthOrOpeningLabel(l.g.p0.month))}</td><td>${l.bill==null?'—':fmtMoney(l.bill)}</td><td>${fmtMoney(l.cash)}</td><td>${l.disc>0.01?fmtMoney(l.disc):'—'}</td><td style="font-weight:700;color:${l.balance==null||l.balance<=0.01?'var(--green)':'var(--red)'};">${l.balance==null?'—':fmtMoney(l.balance)}</td><td>${esc(l.collectors)}${l.c?'':` <button class="btn sm red" onclick="Recovery.openOrphans()">Fix</button>`}</td></tr>`).join('') || '<tr><td colspan="9" class="small-muted">No payments in this period</td></tr>'}
+        ${lines.length?`<tr style="font-weight:700;border-top:2px solid var(--border);"><td colspan="4">TOTAL</td><td>${fmtMoney(tBill)}</td><td>${fmtMoney(tCash)}</td><td>${fmtMoney(tDisc)}</td><td>${fmtMoney(tBal)}</td><td></td></tr>`:''}
+        </tbody></table></div>`;
+      })()}
     `;
   },
   // NEW — Device / Equipment Sales Report: hardware sold to customers in a
