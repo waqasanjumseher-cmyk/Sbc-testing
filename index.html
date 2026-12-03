@@ -4311,8 +4311,28 @@ function salesItemCell(e){
   const base = esc(e.itemName || (e.note||'').replace(/^Sold\s*/,''));
   return (e.status==='Pending Collection' && e.remark) ? base+'<div class="small-muted">'+esc(e.remark)+'</div>' : base;
 }
+// One-time, idempotent: earlier versions posted the "other sale" part of a
+// New Connection under 'New Connection Revenue', which the Sales tab and Sales
+// Report never listed. Re-file those as normal sales (totals do not change —
+// the dashboard already counted both categories together).
+function migrateOtherSales(){
+  let n = 0;
+  State.data.profitLedger.forEach(e=>{
+    if(e.type==='income' && e.category==='New Connection Revenue'){
+      const note = e.note||'';
+      e.category = 'Inventory Sale';
+      e.itemName = /labor|setup/i.test(note) ? 'Setup / Other Charges' : 'Other Sale (New Connection)';
+      e.buyerName = e.buyerName || (note.split(' — ').pop()||'').trim();
+      e.status = 'New Connection'; e.qty = 1; e.unitPrice = Number(e.amount)||0;
+      n++;
+    }
+  });
+  if(n){ persist(); }
+  return n;
+}
 Pages.sales = function(){
   const d = State.data;
+  migrateOtherSales();
   const entries = d.profitLedger.filter(x=>x.category==='Inventory Sale').slice().sort((a,b)=>new Date(b.date)-new Date(a.date));
   const mk = monthKey(todayISO());
   const monthTotal = entries.filter(e=>monthKey(e.date)===mk).reduce((s,e)=>s+Number(e.amount||0),0);
@@ -4343,7 +4363,7 @@ Pages.sales = function(){
               <td>${esc(e.buyerName||'-')}</td>
               <td>${esc(e.status||'-')}</td>
               <td>${fmtMoney(e.amount)}</td>
-              <td><button class="btn sm gray" onclick="Sales.editSale('${e.id}')">Edit</button></td>
+              <td style="white-space:nowrap;"><button class="btn sm gray" onclick="Sales.editSale('${e.id}')">Edit</button> <button class="btn sm red" onclick="Sales.deleteSale('${e.id}')">🗑</button></td>
             </tr>
           `).join('') || '<tr><td colspan="6"><div class="empty-state"><div class="ic">🛒</div>No sales recorded yet — use + Add New Sale above.</div></td></tr>'}
         </tbody>
@@ -4403,6 +4423,22 @@ const Sales = {
     State.data.profitLedger = State.data.profitLedger.filter(x=>x.id!==id);
     persist(); closeModal(); toast('Deleted','ok'); renderPage();
   },
+  // Delete any sale entry (item sale, new-connection sale, pending collection).
+  // If it sold stock from Inventory, offer to put the items back.
+  deleteSale(id){
+    const e = State.data.profitLedger.find(x=>x.id===id && x.category==='Inventory Sale');
+    if(!e){ toast('Sale not found','err'); return; }
+    const label = (e.itemName||'Sale')+' — '+fmtMoney(e.amount)+(e.buyerName?' ('+e.buyerName+')':'');
+    if(!confirm('Delete this sale?\n'+label+'\n\nIt will be removed from Sales totals and reports.')) return;
+    const item = e.itemId ? State.data.inventory.find(x=>x.id===e.itemId) : null;
+    const qty = Number(e.qty)||0;
+    if(item && qty>0 && confirm('Return '+qty+' x '+item.name+' back to stock?\n\nOK = add to stock again\nCancel = leave stock unchanged')){
+      item.qty = Number(item.qty||0) + qty;
+    }
+    State.data.profitLedger = State.data.profitLedger.filter(x=>x.id!==id);
+    persist(); closeModal(); toast('Sale deleted','ok'); renderPage();
+    if(document.getElementById('salesReportBody') && document.getElementById('salesReportBody').innerHTML.trim()) SalesReport.render();
+  },
   // Requirement — Edit Sale form: Buyer Name, Date (date picker), Selling
   // Price, Status (New Connection / Exchanged). Quantity/Item aren't
   // editable here (not part of the requested fields) — Amount is simply
@@ -4430,9 +4466,12 @@ const Sales = {
           </select>
         </div>
       </div>
-      <div class="modal-actions">
-        <button class="btn gray" onclick="closeModal()">Cancel</button>
-        <button class="btn" onclick="Sales.saveEditSale('${id}')">Save</button>
+      <div class="modal-actions" style="justify-content:space-between;">
+        <button class="btn red" onclick="Sales.deleteSale('${id}')">🗑 Delete</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn gray" onclick="closeModal()">Cancel</button>
+          <button class="btn" onclick="Sales.saveEditSale('${id}')">Save</button>
+        </div>
       </div>
     `);
   },
@@ -4460,6 +4499,7 @@ const Sales = {
 };
 const SalesReport = {
   render(){
+    migrateOtherSales();
     const fromEl = $('#salesRepFrom'), toEl = $('#salesRepTo');
     const from = fromEl ? fromEl.value : (State._salesRepFrom || daysAgoISO(90));
     const to = toEl ? toEl.value : (State._salesRepTo || todayISO());
@@ -4477,7 +4517,7 @@ const SalesReport = {
       <div class="table-wrap"><table>
         <thead><tr><th>Date</th><th>Item</th><th>Buyer</th><th>Status</th><th>Amount</th><th></th></tr></thead>
         <tbody>
-          ${rows.map(x=>`<tr><td>${fmtDate(x.date)}</td><td>${salesItemCell(x)}</td><td>${esc(x.buyerName||'-')}</td><td>${esc(x.status||'-')}</td><td>${fmtMoney(x.amount)}</td><td><button class="btn sm gray" onclick="Sales.editSale('${x.id}')">Edit</button></td></tr>`).join('') || '<tr><td colspan="6" class="small-muted">No sales in this period</td></tr>'}
+          ${rows.map(x=>`<tr><td>${fmtDate(x.date)}</td><td>${salesItemCell(x)}</td><td>${esc(x.buyerName||'-')}</td><td>${esc(x.status||'-')}</td><td>${fmtMoney(x.amount)}</td><td style="white-space:nowrap;"><button class="btn sm gray" onclick="Sales.editSale('${x.id}')">Edit</button> <button class="btn sm red" onclick="Sales.deleteSale('${x.id}')">🗑</button></td></tr>`).join('') || '<tr><td colspan="6" class="small-muted">No sales in this period</td></tr>'}
         </tbody>
       </table></div>
     `;
@@ -5103,7 +5143,7 @@ const NewConnection = {
       State.data.profitLedger.push({id:uid('pl'), date:connDate, type:'income', category:'Recovery', amount:recoveryPortion, note:'New connection — current month recovery — '+name});
     }
     if(routerSalePortion>0) State.data.profitLedger.push({id:uid('pl'), date:connDate, type:'income', category:'Inventory Sale', amount:routerSalePortion, note:'Sold 1x '+router.name+' — new connection for '+name});
-    if(otherSalePortion>0) State.data.profitLedger.push({id:uid('pl'), date:connDate, type:'income', category:'New Connection Revenue', amount:otherSalePortion, note:'New connection — sale (above package + router price) — '+name});
+    if(otherSalePortion>0) State.data.profitLedger.push({id:uid('pl'), date:connDate, type:'income', category:'Inventory Sale', amount:otherSalePortion, itemName:'Other Sale (New Connection)', buyerName:name, status:'New Connection', qty:1, unitPrice:otherSalePortion, note:'Sold 1x Other Sale (New Connection) — '+name+' (New Connection)'});
     if(routerCost>0) State.data.profitLedger.push({id:uid('pl'), date:connDate, type:'expense', category:'Material Cost', amount:routerCost, note:'Router issued to '+name});
     const netProfit = amountReceived - routerCost;
     Partners.distributeProfit(netProfit, 'New connection — '+name);
@@ -5281,7 +5321,7 @@ const NewConnection = {
       if(lineAmount>0) State.data.profitLedger.push({id:uid('pl'), date:connDate, type:'income', category:'Inventory Sale', amount:lineAmount, note:'Sold '+m.qty+'x '+m.name+' — new connection for '+name});
     });
     const otherSalePortion = Math.max(0, salePortion - materialSale);
-    if(otherSalePortion>0) State.data.profitLedger.push({id:uid('pl'), date:connDate, type:'income', category:'New Connection Revenue', amount:otherSalePortion, note:'New connection — labor/setup/other charges — '+name});
+    if(otherSalePortion>0) State.data.profitLedger.push({id:uid('pl'), date:connDate, type:'income', category:'Inventory Sale', amount:otherSalePortion, itemName:'Setup / Other Charges', buyerName:name, status:'New Connection', qty:1, unitPrice:otherSalePortion, note:'Sold 1x Setup / Other Charges — '+name+' (New Connection)'});
     if(materialCost>0) State.data.profitLedger.push({id:uid('pl'), date:connDate, type:'expense', category:'Material Cost', amount:materialCost, note:'Hardware issued to '+name});
     // Route Net Profit into the Partnership Profit Distribution Model,
     // split by each partner's equity % (after the material-cost expense
@@ -5361,6 +5401,7 @@ Pages.recovery = function(){
           ${monthOptions.map(m=>`<option value="${m}" ${mk===m?'selected':''}>${monthLabel(m+'-01')}</option>`).join('')}
         </select>
         <button class="btn green" onclick="Recovery.openPaymentGeneral()">💵 New Collection</button>
+        <button class="btn gray" onclick="Recovery.openDownload()">📥 Download Lists</button>
         ${reportBlock('recovery', 'Generate Report — Custom Date Range', 'userRecoveryBody',
           reportRangeControls('recRangeStart','recRangeEnd', rRepFrom, rRepTo, 'Reports.renderUserRecoveryRange()', 'Recovery Report'),
           ()=>Reports.renderUserRecoveryRange())}
@@ -5477,6 +5518,7 @@ Pages.recoveryPending = function(){
         <input id="pendSearch" placeholder="Search by name, phone, or User ID..." value="${esc(searchInit)}">
         <button class="btn green" onclick="Recovery.openPaymentGeneral()">💵 New Collection</button>
         <button class="btn gray" onclick="Recovery.openPendingReport()">📊 Pending Users Report</button>
+        <button class="btn gray" onclick="Recovery.openDownload('ALL','pending')">📥 Download Lists</button>
       </div>
       <div class="rec-mini" id="pendMini"></div>
       <div class="grid grid-3" id="pendStats"></div>
@@ -5925,6 +5967,62 @@ const Recovery = {
   // Removes ONE payment whose user no longer exists (shown as "—" in the
   // Recovery report), together with its matching Recovery income line. It
   // refuses to touch a payment that still belongs to an existing user.
+  // ===== Download lists (Excel): all / paid / pending users =====
+  openDownload(month, kind){
+    const mEl = document.getElementById('recMonth');
+    const cur = month || (mEl && mEl.value) || 'ALL';
+    const months = [...new Set(State.data.recoveryPayments.map(p=>p.month).filter(m=>/^\d{4}-\d{2}$/.test(m)))].sort().reverse();
+    const mk0 = monthKey(todayISO());
+    if(!months.includes(mk0)) months.unshift(mk0);
+    openModal(`
+      <div class="modal-header"><h3>📥 Download User Lists</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+      <div class="field field-full"><label>Period</label>
+        <select id="dlMonth"><option value="ALL" ${cur==='ALL'?'selected':''}>All Months (Cumulative)</option>
+        ${months.map(m=>`<option value="${m}" ${cur===m?'selected':''}>${monthLabel(m+'-01')}</option>`).join('')}</select></div>
+      <div class="small-muted" style="margin:8px 0;">Same figures as the Recovery cards: Balance is what each user still owes (never negative).</div>
+      <div style="display:grid;gap:8px;">
+        <button class="btn" onclick="Recovery.downloadList('all')">👥 All Users</button>
+        <button class="btn green" onclick="Recovery.downloadList('paid')">✅ Paid Users</button>
+        <button class="btn red" onclick="Recovery.downloadList('pending')">⏳ Pending Users</button>
+      </div>`);
+  },
+  _listRows(month){
+    const all = month==='ALL';
+    const rows = State.data.customers.map(c=>{
+      let bill, cash, disc, bal;
+      if(all){
+        bill = custTotalBilled(c); disc = custTotalDiscount(c); cash = custTotalCashRecovered(c); bal = custPendingBalance(c);
+      }else{
+        const pays = State.data.recoveryPayments.filter(p=>p.customerId===c.id && p.month===month);
+        bill = custMonthDueAmount(c, month);
+        cash = pays.reduce((t,p)=>t+paymentCashAmount(p),0);
+        disc = pays.reduce((t,p)=>t+Number(p.discount||0),0);
+        bal = Math.max(0, recRound2(bill - custMonthPaidAmount(c, month)));
+      }
+      const last = State.data.recoveryPayments.filter(p=>p.customerId===c.id && (all||p.month===month)).map(p=>p.date).sort().pop()||'';
+      return {c, bill:recRound2(bill), cash:recRound2(cash), disc:recRound2(disc), bal:recRound2(bal), last};
+    });
+    return rows.sort((x,y)=>(x.c.name||'').localeCompare(y.c.name||''));
+  },
+  downloadList(kind){
+    const month = (document.getElementById('dlMonth')||{}).value || 'ALL';
+    let rows = Recovery._listRows(month);
+    if(kind==='paid') rows = rows.filter(r=>r.bill>0.01 && r.bal<=0.01);
+    else if(kind==='pending') rows = rows.filter(r=>r.bal>0.01);
+    if(!rows.length){ toast('No users in this list','err'); return; }
+    const headers = ['Sr #','User ID','Name','Phone','Address','Package','Status','Bill (PKR)','Paid Cash (PKR)','Discount (PKR)','Balance Due (PKR)','Last Payment'];
+    const data = rows.map((r,i)=>[i+1, r.c.userId||r.c.id, r.c.name||'', r.c.phone||'', r.c.address||'', r.c.package||'', r.c.status||'', r.bill, r.cash, r.disc, r.bal, r.last]);
+    const sum = k=>rows.reduce((t,r)=>t+r[k],0);
+    data.push(['','','TOTAL ('+rows.length+' users)','','','','', recRound2(sum('bill')), recRound2(sum('cash')), recRound2(sum('disc')), recRound2(sum('bal')), '']);
+    const name = ({all:'all_users',paid:'paid_users',pending:'pending_users'})[kind]+'_'+(month==='ALL'?'all_months':month)+'_'+todayISO();
+    if(typeof XLSX!=='undefined'){
+      ExcelIO._downloadWorkbook(name+'.xlsx', kind==='all'?'All Users':kind==='paid'?'Paid Users':'Pending Users', headers, data);
+    }else{ // fallback if the Excel library did not load
+      const csv = [headers,...data].map(r=>r.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\n');
+      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv'})); a.download = name+'.csv'; a.click();
+    }
+    toast(rows.length+' users downloaded','ok'); closeModal();
+  },
   // Lists every payment whose user no longer exists, with Assign / Delete.
   openOrphans(){
     const orph = recOrphanPayments().slice().sort((a,b)=>new Date(a.date)-new Date(b.date));
